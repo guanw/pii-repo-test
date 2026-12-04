@@ -21,18 +21,23 @@ jobs:
       (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'))
     name: Send metadata-only audit request
     runs-on: ubuntu-latest
+    outputs:
+      trusted_sha: ${{ steps.dispatch.outputs.trusted_sha }}
     steps:
       - name: Publish pending status
+        id: dispatch
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          base_sha="$(jq -er '(.merge_group.base_sha // .pull_request.base.sha) | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH")"
+          trusted_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" +            --jq '.commit.sha | select(test("^[0-9a-f]{40}$"))')"
+          test "${#trusted_sha}" -eq 40
+          printf 'trusted_sha=%s\n' "$trusted_sha" >> "$GITHUB_OUTPUT"
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           for script in dispatch.py auditor.py sandbox.py; do
-            gh api "repos/$GITHUB_REPOSITORY/contents/$script?ref=$base_sha" \
+            gh api "repos/$GITHUB_REPOSITORY/contents/$script?ref=$trusted_sha" \
               -H 'Accept: application/vnd.github.raw+json' > "$work/$script"
           done
           python3 "$work/sandbox.py" dispatch
@@ -48,13 +53,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
+          TRUSTED_SHA: ${{ needs.dispatch.outputs.trusted_sha }}
         run: |
           set -eu
-          base_sha="$(jq -er '(.merge_group.base_sha // .pull_request.base.sha) | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH")"
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           for script in dispatch.py auditor.py sandbox.py; do
-            gh api "repos/$GITHUB_REPOSITORY/contents/$script?ref=$base_sha" \
+            gh api "repos/$GITHUB_REPOSITORY/contents/$script?ref=$TRUSTED_SHA" \
               -H 'Accept: application/vnd.github.raw+json' > "$work/$script"
           done
           python3 "$work/sandbox.py" audit
