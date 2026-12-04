@@ -40,7 +40,7 @@ jobs:
     needs: dispatch
     if: >-
       github.event_name == 'merge_group' ||
-      !contains(github.event.pull_request.labels.*.name, 'sandbox-no-result')
+      github.event.pull_request.head.ref != 'pii-demo-no-result'
     name: Run synthetic-only audit
     runs-on: ubuntu-latest
     steps:
