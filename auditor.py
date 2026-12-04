@@ -4,7 +4,7 @@ import json
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Protocol
 
 from dispatch import REPO, identifier, request, valid_sha
@@ -28,13 +28,104 @@ TEST_CARD = "4111111111111111"
 
 
 @dataclass(frozen=True)
+class Source:
+    text: str
+    location: str
+    fix: str
+
+
+@dataclass(frozen=True)
 class Finding:
     category: str
-    masked_hint: str | None = None
+    location: str
+    masked_hint: str
+    fix: str
 
 
 class Judge(Protocol):
-    def find(self, texts: list[str], allowlist: str) -> list[Finding]: ...
+    def find(self, sources: list[Source], allowlist: str) -> list[Finding]: ...
+
+
+def pr_sources(pr):
+    return [Source(pr[field] or "", f"PR #{identifier(pr['number'])} {field}",
+                   f"Remove or replace the value in the PR {field}.")
+            for field in ("title", "body")]
+
+
+def commit_sources(row):
+    sha = row["sha"]
+    if not valid_sha(sha):
+        raise ValueError("Invalid commit")
+    commit = row["commit"]
+    fix = f"Amend commit {sha[:7]} and force-push with lease."
+    return [Source(commit["message"], f"Commit {sha} message", fix),
+            *(Source(commit[field]["email"], f"Commit {sha} {field} email",
+                     f"Use a work or GitHub noreply email. {fix}")
+              for field in ("author", "committer"))]
+
+
+def diff_sources(file, index):
+    name = file["filename"]
+    public_name = (name if re.fullmatch(r"[A-Za-z0-9_./ -]+", name)
+                   and not any(pattern.search(name) for pattern in PATTERNS.values())
+                   else f"Changed file #{index} (path withheld)")
+    yield Source(name, f"Changed file #{index} name", "Rename the file without the sensitive value.")
+    old = new = None
+    for line in file["patch"].splitlines():
+        hunk = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if hunk:
+            old, new = map(int, hunk.groups())
+        elif new is not None and line.startswith("+"):
+            yield Source(line[1:], f"{public_name}:{new}",
+                         "Replace the value with synthetic data and amend affected commits.")
+            new += 1
+        elif old is not None and line.startswith("-"):
+            yield Source(line[1:], f"{public_name}:{old} (removed line)",
+                         "Keep it out of the new code; ask a maintainer about removing it from history.")
+            old += 1
+        elif new is not None and line.startswith(" "):
+            yield Source(line[1:], f"{public_name}:{new} (context)",
+                         "Replace the value with synthetic data; review its presence in history.")
+            old += 1
+            new += 1
+        elif line and not line.startswith("\\"):
+            raise ValueError("Invalid diff")
+
+
+def mask(rule, value):
+    if rule == "email" or (rule == "customer-data" and PATTERNS["email"].fullmatch(value)):
+        local, domain = value.rsplit("@", 1)
+        return f"{local[0] if len(local) > 1 and local[0].isalnum() else ''}***@{domain}"
+    if rule in {"phone", "government-id", "payment-card"}:
+        return f"****{digits(value)[-4:]}"
+    if rule == "customer-data" and len(value) > 1 and value[0].isalpha():
+        return f"{value[0]}***"
+    return "[withheld]"
+
+
+def status_description(findings):
+    count = len(findings)
+    prefix = f"{count} PII finding{'s' if count != 1 else ''}"
+    shown = []
+    for finding in findings:
+        entry = f"{finding.category} in {finding.location}"
+        suffix = "; see details" if len(shown) + 1 < count else ""
+        if len(f"{prefix}: {', '.join([*shown, entry])}{suffix}") > 140:
+            break
+        shown.append(entry)
+    return prefix + (f": {', '.join(shown)}" if shown else "") + (
+        "; see details" if len(shown) < count else "")
+
+
+def details_markdown(findings):
+    if not findings:
+        return "## PII audit\n\nNo PII findings.\n"
+    rows = ["## PII audit", "", "| Type | Location | Masked value | How to fix |",
+            "| --- | --- | --- | --- |"]
+    for f in findings:
+        cells = [field.replace("|", "&#124;") for field in (f.category, f.location, f"`{f.masked_hint}`", f.fix)]
+        rows.append("| " + " | ".join(cells) + " |")
+    return "\n".join(rows) + "\n"
 
 
 def digits(value):
@@ -63,12 +154,12 @@ class PatternJudge:
         self.key = key
         self.synthetic = synthetic
 
-    def find(self, texts, allowlist):
+    def find(self, sources, allowlist):
         accepted = {tuple(line.split()) for line in allowlist.splitlines()
                     if re.fullmatch(r"[a-z-]+ [a-f0-9]{64}", line)}
         findings = {}
-        for text in texts:
-            for line in text.splitlines():
+        for source in sources:
+            for line in source.text.splitlines():
                 candidates = [(rule, m.group(1) if m.lastindex else m.group())
                               for rule, pattern in PATTERNS.items() for m in pattern.finditer(line)]
                 candidates.extend(("customer-data", m.group(1)) for m in CUSTOMER.finditer(line))
@@ -95,7 +186,8 @@ class PatternJudge:
                         continue
                     if self.key and (rule, fingerprint(self.key, rule, value)) in accepted:
                         continue
-                    findings[rule] = Finding(rule)
+                    findings[(rule, source.location, value)] = Finding(
+                        rule, source.location, mask(rule, value), source.fix)
         return list(findings.values())
 
 
@@ -116,32 +208,31 @@ def audit(payload, api, token, judge):
         members = {str(identifier(number)): sha}
     else:
         raise ValueError("Unsupported event")
-    texts = []
+    sources = []
     for number, member_head in members.items():
         pr_url = f"{prefix}/pulls/{identifier(number)}"
         pr = request(pr_url, token)
         if pr["draft"] is not False or pr["head"]["sha"] != member_head:
             raise ValueError("Draft or stale PR")
-        texts.extend((pr["title"], pr["body"] or ""))
+        sources.extend(pr_sources(pr))
         if kind == "pull_request":
             files = request(f"{pr_url}/files", token)
             if len(files) != pr["changed_files"]:
                 raise ValueError("Incomplete file data")
-            for file in files:
-                texts.extend((file["filename"], file["patch"]))
+            for index, file in enumerate(files, 1):
+                sources.extend(diff_sources(file, index))
         commits = request(f"{pr_url}/commits", token)
         if len(commits) != pr["commits"]:
             raise ValueError("Incomplete commit data")
         for row in commits:
-            commit = row["commit"]
-            texts.extend((commit["message"], commit["author"]["email"], commit["committer"]["email"]))
+            sources.extend(commit_sources(row))
     if kind == "merge_group":
         compare = request(f"{prefix}/compare/{base}...{sha}", token)
         if compare["complete"] is not True:
             raise ValueError("Incomplete candidate diff")
-        for file in compare["files"]:
-            texts.extend((file["filename"], file["patch"]))
-    result = judge.find(texts, request(f"{prefix}/contents/.pii-allowlist?ref=main", token)["text"])
+        for index, file in enumerate(compare["files"], 1):
+            sources.extend(diff_sources(file, index))
+    result = judge.find(sources, request(f"{prefix}/contents/.pii-allowlist?ref=main", token)["text"])
     for number, member_head in members.items():
         pr = request(f"{prefix}/pulls/{identifier(number)}", token)
         if pr["draft"] is not False or pr["head"]["sha"] != member_head:
@@ -153,6 +244,6 @@ def private_alert(sha, findings, members):
     return json.dumps({
         "links": [f"https://github.com/{REPO}/pull/{number}" for number in members],
         "candidate_sha": sha,
-        "findings": [{"category": f.category, "masked_hint": f.masked_hint} for f in findings],
+        "findings": [asdict(f) for f in findings],
         "recommendation": "Remove the sensitive data, amend affected commits if needed, and retry.",
     })

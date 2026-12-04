@@ -44,7 +44,7 @@ jobs:
     name: Run synthetic-only audit
     runs-on: ubuntu-latest
     steps:
-      - name: Publish generic result
+      - name: Publish result and masked findings
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}

@@ -8,7 +8,6 @@ REPO = "guanw/pii-repo-test"
 CONTEXT = "pii-audit"
 PENDING = "PII check pending"
 SUCCESS = "PII check passed"
-FAILURE = "PII check failed; a maintainer will follow up"
 ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review", "edited"}
 
 
@@ -64,9 +63,11 @@ def payload_for(event, kind, run_id, attempt):
             "run_url": f"https://github.com/{REPO}/actions/runs/{run_id}"}
 
 
-def set_status(api, token, sha, state, description):
-    return request(f"{api}/repos/{REPO}/statuses/{sha}", token,
-                   {"context": CONTEXT, "state": state, "description": description})
+def set_status(api, token, sha, state, description, target_url=None):
+    data = {"context": CONTEXT, "state": state, "description": description}
+    if target_url:
+        data["target_url"] = target_url
+    return request(f"{api}/repos/{REPO}/statuses/{sha}", token, data)
 
 
 def dispatch(event, kind, run_id, attempt, api, token, webhook, secret):

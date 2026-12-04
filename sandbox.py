@@ -4,8 +4,8 @@ import os
 import sys
 from pathlib import Path
 
-from auditor import PatternJudge
-from dispatch import FAILURE, PENDING, REPO, SUCCESS, payload_for, request, set_status
+from auditor import PatternJudge, commit_sources, details_markdown, diff_sources, pr_sources, status_description
+from dispatch import PENDING, REPO, SUCCESS, payload_for, request, set_status
 
 SYNTHETIC_KEY = b"local-demo-allowlist-key"
 
@@ -20,7 +20,7 @@ def run(mode):
         return
     sha = payload["sha"]
     if mode == "dispatch":
-        set_status(api, token, sha, "pending", PENDING)
+        set_status(api, token, sha, "pending", PENDING, payload["run_url"])
         print(json.dumps(payload))
         return
     if kind != "pull_request":
@@ -32,24 +32,26 @@ def run(mode):
     pr = request(pr_url, token)
     if pr["draft"] or pr["head"]["sha"] != sha:
         return
-    texts = [pr["title"], pr["body"] or ""]
+    sources = pr_sources(pr)
     files = request(f"{pr_url}/files?per_page=100", token)
     commits = request(f"{pr_url}/commits?per_page=100", token)
     if len(files) != pr["changed_files"] or len(commits) != pr["commits"]:
         raise ValueError("Incomplete candidate")
-    for file in files:
-        texts.extend((file["filename"], file["patch"]))
+    for index, file in enumerate(files, 1):
+        sources.extend(diff_sources(file, index))
     for row in commits:
-        commit = row["commit"]
-        texts.extend((commit["message"], commit["author"]["email"], commit["committer"]["email"]))
+        sources.extend(commit_sources(row))
     allowlist = request(f"{prefix}/contents/.pii-allowlist?ref={payload['base_sha']}", token)
     trusted = base64.b64decode(allowlist["content"]).decode()
-    findings = PatternJudge(SYNTHETIC_KEY, synthetic=True).find(texts, trusted)
+    findings = PatternJudge(SYNTHETIC_KEY, synthetic=True).find(sources, trusted)
     latest = request(pr_url, token)
     if (latest["draft"] or latest["head"]["sha"] != sha
             or latest["body"] != pr["body"] or latest["title"] != pr["title"]):
         return
-    set_status(api, token, sha, "failure" if findings else "success", FAILURE if findings else SUCCESS)
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+        summary.write(details_markdown(findings))
+    description = status_description(findings) if findings else SUCCESS
+    set_status(api, token, sha, "failure" if findings else "success", description, payload["run_url"])
 
 
 if __name__ == "__main__":
