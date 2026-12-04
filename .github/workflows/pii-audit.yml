@@ -1,0 +1,60 @@
+name: pii-audit
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+concurrency:
+  group: audit-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
+  cancel-in-progress: true
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'guanw/pii-repo-test' &&
+      ((github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'))
+    name: Send metadata-only audit request
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish pending status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          base_sha="$(jq -er '(.merge_group.base_sha // .pull_request.base.sha) | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH")"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          for script in dispatch.py auditor.py sandbox.py; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/$script?ref=$base_sha" \
+              -H 'Accept: application/vnd.github.raw+json' > "$work/$script"
+          done
+          python3 "$work/sandbox.py" dispatch
+  audit:
+    needs: dispatch
+    if: >-
+      github.event_name == 'merge_group' ||
+      !contains(github.event.pull_request.labels.*.name, 'sandbox-no-result')
+    name: Run synthetic-only audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish generic result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          base_sha="$(jq -er '(.merge_group.base_sha // .pull_request.base.sha) | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH")"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          for script in dispatch.py auditor.py sandbox.py; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/$script?ref=$base_sha" \
+              -H 'Accept: application/vnd.github.raw+json' > "$work/$script"
+          done
+          python3 "$work/sandbox.py" audit
