@@ -31,7 +31,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          trusted_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" +            --jq '.commit.sha | select(test("^[0-9a-f]{40}$"))')"
+          trusted_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha | select(test("^[0-9a-f]{40}$"))')"
           test "${#trusted_sha}" -eq 40
           printf 'trusted_sha=%s\n' "$trusted_sha" >> "$GITHUB_OUTPUT"
           work="$(mktemp -d)"
