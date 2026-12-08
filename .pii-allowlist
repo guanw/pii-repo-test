@@ -1,1 +1,3 @@
-email 455f5d479a5253e324436ec058f4c92ce1b94be297a61f2c1d2fb469ed44b8cc
+# Maintainer-approved SHA-256 fingerprints for verified benign values only.
+# One lowercase hex digest per line: SHA-256 of category, NUL, normalized value.
+# See fingerprint() in scripts/pii_audit.py. Never add raw values or real PII.

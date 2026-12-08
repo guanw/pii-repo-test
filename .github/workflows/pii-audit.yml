@@ -1,65 +1,40 @@
-name: pii-audit
+name: PII audit
+
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, edited]
-  merge_group:
-    types: [checks_requested]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  issue_comment:
+    types: [created, edited, deleted]
+  repository_dispatch:
+    types: [pii-devin-verdict]
+
 permissions:
   contents: read
   pull-requests: read
   statuses: write
-concurrency:
-  group: audit-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
-  cancel-in-progress: true
+
 jobs:
-  dispatch:
+  pattern-scan:
+    name: pattern-scan
     if: >-
       github.repository == 'guanw/pii-repo-test' &&
-      ((github.event_name == 'pull_request' && !github.event.pull_request.draft &&
-        github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'))
-    name: Send metadata-only audit request
-    runs-on: ubuntu-latest
-    outputs:
-      trusted_sha: ${{ steps.dispatch.outputs.trusted_sha }}
+      ((github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request) ||
+       (github.event_name == 'repository_dispatch' && vars.PII_DEVIN_SENDER_ID != '' &&
+        format('{0}', github.event.sender.id) == vars.PII_DEVIN_SENDER_ID))
+    concurrency:
+      group: pii-audit-${{ github.event.pull_request.number || github.event.issue.number || github.event.client_payload.pr_number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - name: Publish pending status
-        id: dispatch
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Scan pull request data
         env:
-          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          trusted_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha | select(test("^[0-9a-f]{40}$"))')"
-          test "${#trusted_sha}" -eq 40
-          printf 'trusted_sha=%s\n' "$trusted_sha" >> "$GITHUB_OUTPUT"
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          for script in dispatch.py auditor.py sandbox.py; do
-            gh api "repos/$GITHUB_REPOSITORY/contents/$script?ref=$trusted_sha" \
-              -H 'Accept: application/vnd.github.raw+json' > "$work/$script"
-          done
-          python3 "$work/sandbox.py" dispatch
-  audit:
-    needs: dispatch
-    if: >-
-      github.event_name == 'merge_group' ||
-      github.event.pull_request.head.ref != 'pii-demo-no-result'
-    name: Run synthetic-only audit
-    runs-on: ubuntu-latest
-    steps:
-      - name: Publish result and masked findings
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-          TRUSTED_SHA: ${{ needs.dispatch.outputs.trusted_sha }}
-        run: |
-          set -eu
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          for script in dispatch.py auditor.py sandbox.py; do
-            gh api "repos/$GITHUB_REPOSITORY/contents/$script?ref=$TRUSTED_SHA" \
-              -H 'Accept: application/vnd.github.raw+json' > "$work/$script"
-          done
-          python3 "$work/sandbox.py" audit
+          PII_DEVIN_SENDER_ID: ${{ vars.PII_DEVIN_SENDER_ID }}
+        run: python3 scripts/pii_audit.py
