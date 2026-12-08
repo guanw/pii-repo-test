@@ -1,4 +1,4 @@
-"""Scan PR data without running candidate code or publishing raw findings."""
+"""Scan PR data and publish only masked findings."""
 
 import argparse
 import hashlib
@@ -13,6 +13,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 REPO = "guanw/pii-repo-test"
 API = f"https://api.github.com/repos/{REPO}"
 CONTEXT = "pii-audit"
+GITHUB_ACTIONS_BOT_ID = 41898282
 DEVIN_EVENT = "pii-devin-verdict"
 WAITING = "Pattern scan clean; waiting for Devin review on approval"
 SAFE_DOMAINS = {
@@ -45,7 +46,10 @@ PATTERNS = {
 }
 PATTERNS = {name: re.compile(pattern) for name, pattern in PATTERNS.items()}
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-COMMIT_LOCATION = re.compile(r"Commit [0-9a-f]{40} message")
+COMMIT_LOCATION = re.compile(r"Commit [0-9a-f]{40} (?P<field>message|(?:author|committer)\.email)")
+COMMIT_EMAIL_FIX = ("Set git user.email to your GitHub noreply address, rewrite the affected commits with that "
+                    "address in the flagged metadata fields, and push the rewritten branch with force-with-lease. "
+                    "Changing Signed-off-by alone does not change commit metadata.")
 FILE_LOCATION = re.compile(
     r"(?:File (?P<file>[A-Za-z0-9_./ -]+)|"
     r"(?P<path>[A-Za-z0-9_./ -]+|Changed file #[1-9][0-9]* \(path withheld\)):[1-9][0-9]{0,8})"
@@ -74,6 +78,14 @@ class DevinVerdict:
     head: str
     digest: str
     findings: tuple[Finding, ...]
+
+
+class UnsupportedForkPR(ValueError):
+    pass
+
+
+class IneligibleAudit(ValueError):
+    pass
 
 
 def digits(value):
@@ -236,11 +248,17 @@ def scan_pr(pr, files, commits, allowlist):
         yield from scan_patch(file, i, allowlist)
     for row in commits:
         commit = sha(row["sha"])
+        metadata = row["commit"]
         fix = "Amend the commit message and push the rewritten branch with force-with-lease."
-        for finding in scan(row["commit"]["message"], f"Commit {commit} message", fix, allowlist):
+        for finding in scan(metadata["message"], f"Commit {commit} message", fix, allowlist):
             if finding.kind == "email":
                 finding = replace(finding, fix=f"{fix} Use your GitHub noreply address in Signed-off-by.")
             yield finding
+        for field in ("author", "committer"):
+            email = (metadata.get(field) or {}).get("email") or ""
+            for finding in scan(email, f"Commit {commit} {field}.email", COMMIT_EMAIL_FIX, allowlist):
+                if finding.kind == "email":
+                    yield finding
 
 
 def scan_history(github, commits, allowlist):
@@ -309,6 +327,16 @@ class GitHub:
             raise ValueError("Incomplete commit diff")
         return files, parents[0]["sha"] if parents else None
 
+    def latest_audit_status(self, head):
+        for page in range(1, 12):
+            rows = self.request(f"commits/{sha(head)}/statuses?per_page=100&page={page}")
+            for row in rows:
+                if row["context"] == CONTEXT:
+                    return row
+            if len(rows) < 100:
+                return {}
+        return {}
+
     def status(self, head, state, description, run_url):
         self.request(f"statuses/{sha(head)}", {"context": CONTEXT, "state": state,
                                               "description": description, "target_url": run_url})
@@ -324,11 +352,24 @@ def snapshot_digest(pr):
     return hashlib.sha256(json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def stored_verdict(status, marker):
+    if not status or (status.get("creator") or {}).get("id") != GITHUB_ACTIONS_BOT_ID:
+        return None
+    description = status["description"]
+    if isinstance(description, str):
+        for verdict in ("pass", "fail"):
+            if description.endswith(f"; Devin {verdict} {marker}"):
+                return verdict
+    return None
+
+
 def devin_location_fix(location):
     if location in {"PR title", "PR body"}:
         return f"Remove or replace the value in the {location}."
-    if COMMIT_LOCATION.fullmatch(location):
-        return "Amend the commit message and push the rewritten branch with force-with-lease."
+    if match := COMMIT_LOCATION.fullmatch(location):
+        if match["field"] == "message":
+            return "Amend the commit message and push the rewritten branch with force-with-lease."
+        return COMMIT_EMAIL_FIX
     match = FILE_LOCATION.fullmatch(location)
     if match:
         path = match["file"] or match["path"]
@@ -367,44 +408,100 @@ def dispatch_verdict(event, sender_id):
     return number, DevinVerdict(head, digest, tuple(findings))
 
 
-def audit(github, number, allowlist, *, expected_head=None, run_url=None, summary_path=None,
+def audit(github, number, allowlist=None, *, expected_head=None, run_url=None, summary_path=None,
           devin=None, ignore_ineligible=False):
     endpoint = f"pulls/{number}"
-    pr = github.request(endpoint)
-    if pr["draft"] or pr["state"] != "open" or pr["base"]["ref"] != "main":
-        if ignore_ineligible:
-            return []
-        raise ValueError("PR is no longer eligible")
-    head = sha(pr["head"]["sha"])
-    if run_url:
+
+    def current_target():
+        pr = github.request(endpoint)
+        if pr["draft"] or pr["state"] != "open" or pr["base"]["ref"] != "main":
+            if ignore_ineligible:
+                return None
+            raise IneligibleAudit("PR is no longer eligible")
+        if run_url and (pr["head"]["repo"] or {}).get("full_name") != REPO:
+            raise UnsupportedForkPR
+        head = sha(pr["head"]["sha"])
         if expected_head is not None and head != expected_head:
-            raise ValueError("Stale head")
-        github.status(head, "pending", "PII audit in progress", run_url)
-    files = github.pages(f"{endpoint}/files", pr["changed_files"])
-    if any(needs_blob_check(file) for file in files):
-        comparison = github.request(f"compare/{sha(pr['base']['sha'])}...{head}?per_page=1")
-        files = list(verify_patchless_files(github, files, comparison["merge_base_commit"]["sha"]))
-    commits = github.pages(f"{endpoint}/commits", pr["commits"])
-    findings = list(scan_pr(pr, files, commits, allowlist))
-    findings.extend(scan_history(github, commits, allowlist))
-    findings.extend(scan_conversation(github, number, pr["comments"], allowlist))
-    matching_verdict = devin is not None and devin.head == head and devin.digest == snapshot_digest(pr)
-    if matching_verdict:
-        findings.extend(devin.findings)
-    if snapshot(github.request(endpoint)) != snapshot(pr):
-        raise ValueError("PR changed during the audit")
-    if summary_path:
-        summary = render_summary(findings)
-        if not findings and not matching_verdict:
-            summary = f"## PII audit\n\n{WAITING}.\n"
-        summary_path.write_text(summary, encoding="utf-8")
-    if run_url:
-        if findings:
-            github.status(head, "failure", f"PII findings: {len(findings)}; see Details", run_url)
-        elif matching_verdict:
-            github.status(head, "success", "PII audit passed", run_url)
-        else:
-            github.status(head, "pending", WAITING, run_url)
+            raise IneligibleAudit("Stale head")
+        if devin is not None and (devin.head != head or devin.digest != snapshot_digest(pr)):
+            return None
+        return pr, head
+
+    try:
+        target = current_target()
+    except (UnsupportedForkPR, IneligibleAudit):
+        raise
+    except Exception:
+        if run_url:
+            try:
+                if recovered := current_target():
+                    state = "failure" if devin is not None and devin.findings else "pending"
+                    github.status(recovered[1], state, "PII audit did not complete", run_url)
+            except Exception:
+                pass
+        raise
+    if target is None:
+        return []
+    pr, head = target
+    findings = []
+    previous, verdict, marker = {}, None, None
+    pending_written = False
+
+    def publish(state, description):
+        if verdict:
+            description += f"; Devin {verdict} {marker}"
+        github.status(head, state, description, run_url)
+
+    try:
+        if run_url:
+            marker = f"#{number}/{snapshot_digest(pr)}"
+            if devin is not None:
+                verdict = "fail" if devin.findings else "pass"
+            else:
+                previous = github.latest_audit_status(head)
+                verdict = stored_verdict(previous, marker)
+            preserve = devin is None and verdict is not None
+            if not preserve:
+                publish("pending", "PII audit in progress")
+                pending_written = True
+        if allowlist is None:
+            allowlist = load_allowlist(Path(__file__).resolve().parents[1] / ".pii-allowlist")
+        files = github.pages(f"{endpoint}/files", pr["changed_files"])
+        if any(needs_blob_check(file) for file in files):
+            comparison = github.request(f"compare/{sha(pr['base']['sha'])}...{head}?per_page=1")
+            files = list(verify_patchless_files(github, files, comparison["merge_base_commit"]["sha"]))
+        commits = github.pages(f"{endpoint}/commits", pr["commits"])
+        findings.extend(scan_pr(pr, files, commits, allowlist))
+        findings.extend(scan_history(github, commits, allowlist))
+        findings.extend(scan_conversation(github, number, pr["comments"], allowlist))
+        if devin is not None:
+            findings.extend(devin.findings)
+        if snapshot(github.request(endpoint)) != snapshot(pr):
+            raise ValueError("PR changed during the audit")
+        if verdict == "fail" and devin is None:
+            findings.append(Finding("Devin review", "PR", "Withheld", "Resolve the Devin findings and request a new review."))
+        if summary_path:
+            summary = render_summary(findings)
+            if not findings and verdict is None:
+                summary = f"## PII audit\n\n{WAITING}.\n"
+            summary_path.write_text(summary, encoding="utf-8")
+        if run_url:
+            pending_written = False
+            if findings:
+                publish("failure", f"PII findings: {len(findings)}; see Details")
+            elif verdict == "pass":
+                if not preserve or previous["state"] != "success":
+                    publish("success", "PII audit passed")
+            else:
+                publish("pending", WAITING)
+    except Exception:
+        has_findings = bool(findings or (devin and devin.findings)) or verdict == "fail"
+        if run_url and (has_findings or not pending_written):
+            try:
+                publish("failure" if has_findings else "pending", "PII audit did not complete")
+            except Exception:
+                pass
+        raise
     return findings
 
 
@@ -423,11 +520,10 @@ def main():
     args = parser.parse_args()
     try:
         github = GitHub(os.environ["GITHUB_TOKEN"])
-        allowlist = load_allowlist(Path(__file__).resolve().parents[1] / ".pii-allowlist")
         if args.pr is not None:
             if args.pr < 1:
                 raise ValueError("Invalid PR number")
-            findings = audit(github, args.pr, allowlist)
+            findings = audit(github, args.pr)
             print(render_summary(findings), end="")
         else:
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
@@ -435,7 +531,7 @@ def main():
             if event["repository"]["full_name"] != REPO or not re.fullmatch(r"[0-9]+", run):
                 raise ValueError("Invalid audit target")
             event_name = os.environ["GITHUB_EVENT_NAME"]
-            if event_name == "pull_request_target":
+            if event_name == "pull_request":
                 pr = event["pull_request"]
                 number, expected_head, devin = int(pr["number"]), sha(pr["head"]["sha"]), None
             elif event_name == "issue_comment":
@@ -450,13 +546,16 @@ def main():
                 expected_head = None
             else:
                 raise ValueError("Invalid audit event")
-            findings = audit(github, number, allowlist, expected_head=expected_head, devin=devin,
+            findings = audit(github, number, expected_head=expected_head, devin=devin,
                              ignore_ineligible=event_name == "issue_comment",
                              run_url=f"https://github.com/{REPO}/actions/runs/{run}",
-                             summary_path=Path(os.environ["GITHUB_STEP_SUMMARY"]))
+                             summary_path=Path(os.environ.get("GITHUB_STEP_SUMMARY", "")))
         return int(bool(findings))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        print("PII audit did not complete. No passing result was published.")
+    except UnsupportedForkPR:
+        print("Fork pull requests are not supported by the PII audit. Use a branch in this repository.")
+        return 1
+    except Exception:
+        print("PII audit did not complete.")
         return 1
 
 
